@@ -94,6 +94,11 @@ static unsigned accent_rgb = 0xE8A03C;
 static unsigned accent_hi_rgb = 0xF2B25C;
 static unsigned accent_lo_rgb = 0xCE8A2F;
 static unsigned on_accent_rgb = 0x14100A;
+/* Rainbow mode cycles the accent; the base colour is restored when it is
+ * switched off so an explicit accent is never lost. */
+static unsigned accent_base_rgb = 0xE8A03C;
+static int rainbow_mode = 0;
+static double rainbow_start = 0.0;
 #define C_ACCENT    accent_rgb
 #define C_ACCENT_HI accent_hi_rgb
 #define C_ACCENT_LO accent_lo_rgb
@@ -223,12 +228,71 @@ static unsigned accent_mix(unsigned rgb, unsigned toward, double amount)
     return ((unsigned)r << 16) | ((unsigned)g << 8) | (unsigned)b;
 }
 
-static void accent_set(unsigned rgb)
+/* One full hue wheel every eight seconds, rendered as a saturated RGB
+ * triple.  t is seconds since rainbow mode was switched on. */
+static unsigned rainbow_color(double t)
+{
+    double phase = fmod(t, 8.0);
+    if (phase < 0.0)
+        phase += 8.0;
+    double h = phase * 0.75;
+    int i = (int)h;
+    double f = h - i;
+    double q = 1.0 - f;
+    double r = 0.0, g = 0.0, b = 0.0;
+    switch (i) {
+    case 0: r = 1.0; g = f;   b = 0.0; break;
+    case 1: r = q;   g = 1.0; b = 0.0; break;
+    case 2: r = 0.0; g = 1.0; b = f;   break;
+    case 3: r = 0.0; g = q;   b = 1.0; break;
+    case 4: r = f;   g = 0.0; b = 1.0; break;
+    default:r = 1.0; g = 0.0; b = q;   break;
+    }
+    return ((unsigned)lround(r * 255.0) << 16) |
+           ((unsigned)lround(g * 255.0) << 8) |
+           (unsigned)lround(b * 255.0);
+}
+
+static void accent_apply(unsigned rgb)
 {
     accent_rgb = rgb;
     accent_hi_rgb = accent_mix(rgb, 0xFFFFFF, 0.16);
     accent_lo_rgb = accent_mix(rgb, 0x000000, 0.14);
     on_accent_rgb = accent_ink(rgb);
+}
+
+static void accent_set(unsigned rgb)
+{
+    rainbow_mode = 0;   /* an explicit colour takes over */
+    accent_base_rgb = rgb;
+    accent_apply(rgb);
+}
+
+static void rainbow_set(int on, double t)
+{
+    int was_on = rainbow_mode;
+    rainbow_mode = on ? 1 : 0;
+    if (rainbow_mode) {
+        if (!was_on) {
+            rainbow_start = t;
+            accent_apply(rainbow_color(0.0));
+        }
+    } else if (was_on) {
+        accent_apply(accent_base_rgb);
+    }
+}
+
+/* Returns 1 only when the quantized hue changed. The frame loop already
+ * repaints for its ambient animation, so this only guards redundant work. */
+static int accent_tick(double t)
+{
+    if (!rainbow_mode)
+        return 0;
+    unsigned rgb = rainbow_color(t - rainbow_start);
+    if (rgb == accent_rgb)
+        return 0;
+    accent_apply(rgb);
+    return 1;
 }
 
 /* Remove a leading '#RRGGBB' (or '#RRGGBB' with quotes removed by the shell),
@@ -238,6 +302,15 @@ static int accent_cli(int *argc, char **argv)
     for (int i = 1; i < *argc; i++) {
         const char *value = NULL;
         int consumed = 0;
+
+        if (!strcmp(argv[i], "--rainbow") || !strcmp(argv[i], "rainbow")) {
+            rainbow_set(1, mono_sec());
+            for (int j = i; j + 1 < *argc; j++)
+                argv[j] = argv[j + 1];
+            (*argc)--;
+            i--;
+            continue;
+        }
 
         if (!strcmp(argv[i], "--accent")) {
             if (i + 1 >= *argc) {
@@ -1475,6 +1548,9 @@ static void paint_footer(cairo_t *cr, const View *v, int running)
 
 static void paint_content(cairo_t *cr, const View *v)
 {
+    /* Rainbow follows wall time, not the clamped animation clock. */
+    accent_tick(mono_sec());
+
     const Snap *s = v->s;
     int running = is_running(s->phase);
     int done = s->phase == PH_DONE;
@@ -2793,6 +2869,25 @@ ctl_handle_line(App *a, char *line)
         return;
     }
 
+    if (!strncmp(line, "rainbow", 7) &&
+        (line[7] == '\0' || line[7] == ' ' || line[7] == '\t')) {
+        const char *arg = line + 7;
+        while (*arg == ' ' || *arg == '\t')
+            arg++;
+        int on;
+        if (!*arg || !strcmp(arg, "toggle"))
+            on = !rainbow_mode;
+        else if (!strcmp(arg, "on"))
+            on = 1;
+        else if (!strcmp(arg, "off"))
+            on = 0;
+        else
+            return;
+        rainbow_set(on, mono_sec());
+        a->dirty = 1;
+        return;
+    }
+
     if (strncmp(line, "accent", 6) == 0 &&
         (line[6] == ' ' || line[6] == '\t')) {
         const char *arg = line + 6;
@@ -2800,6 +2895,7 @@ ctl_handle_line(App *a, char *line)
             arg++;
         unsigned rgb;
         if (accent_parse(arg, &rgb)) {
+            rainbow_mode = 0;   /* an explicit colour takes over */
             accent_set(rgb);
             a->dirty = 1;
         }
@@ -3152,9 +3248,10 @@ int main(int argc, char **argv)
         return 2;
 
     if (argc >= 2 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) {
-        printf("usage: %s [ACCENT] [--screenshot PATH]\n\n"
+        printf("usage: %s [ACCENT] [rainbow] [--screenshot PATH]\n\n"
                "  ACCENT              #RRGGBB or RRGGBB, for example '#378484'\n"
                "  --accent COLOR      explicit form of ACCENT\n"
+               "  rainbow             cycle accent colours (or --rainbow)\n"
                "  --screenshot PATH   render a demo frame to PATH and exit\n\n"
                "the default accent is #E8A03C (amber)\n\n"
                "controls: Space/Enter start or stop, Esc/q quit\n"
