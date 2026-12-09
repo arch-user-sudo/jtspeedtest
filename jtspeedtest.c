@@ -7,6 +7,7 @@
  *   ./jtspeedtest
  *   ./jtspeedtest '#378484'   (optional accent override)
  *   ./jtspeedtestctl accent '#378484'   (change accent while running)
+ *   ./jtspeedtestctl fonts   (re-read /etc/jt/fonts.conf while running)
  *
  * Controls:
  *   Space / Enter   start or stop a test
@@ -52,6 +53,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -76,7 +78,9 @@ static double content_dy(void)
     return dy > 0.0 ? dy : 0.0;
 }
 
-#define FONT_FAMILY "Liberation"
+#define FONT_FAMILY_DEFAULT "Liberation"
+/* Shared interface font, read from /etc/jt/fonts.conf (written by jtsettings). */
+static char g_font_family[128] = FONT_FAMILY_DEFAULT;
 
 #define C_BG        0x030303
 #define C_BG_TOP    0x070708
@@ -377,7 +381,7 @@ static PangoFontDescription *font_get(double size, int weight)
             return g_fonts[i].fd;
 
     PangoFontDescription *fd = pango_font_description_new();
-    pango_font_description_set_family(fd, FONT_FAMILY);
+    pango_font_description_set_family(fd, g_font_family);
     pango_font_description_set_absolute_size(fd, size * PANGO_SCALE);
     pango_font_description_set_weight(fd, (PangoWeight)weight);
 
@@ -387,6 +391,61 @@ static PangoFontDescription *font_get(double size, int weight)
         g_font_count++;
     }
     return fd;
+}
+
+static void font_cache_clear(void)
+{
+    for (int i = 0; i < g_font_count; i++)
+        pango_font_description_free(g_fonts[i].fd);
+    g_font_count = 0;
+}
+
+/* Shared, world-writable interface font written by jtsettings. Accepts
+ * "font=", "font_family=" or a bare family name. Returns 1 when a family was
+ * found and applied. */
+#define FONTS_SYSTEM_CONF "/etc/jt/fonts.conf"
+
+static int fonts_config_load(void)
+{
+    FILE *f = fopen(FONTS_SYSTEM_CONF, "r");
+    if (!f) return 0;
+
+    char line[256];
+    int found = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        char *end = s + strlen(s);
+        while (end > s && (end[-1] == '\n' || end[-1] == '\r' ||
+                           end[-1] == ' ' || end[-1] == '\t')) {
+            *--end = '\0';
+        }
+        if (!*s || *s == '#') continue;
+
+        char *eq = strchr(s, '=');
+        char *key = "";
+        char *value = s;
+        if (eq) {
+            *eq = '\0';
+            key = s;
+            value = eq + 1;
+            char *key_end = key + strlen(key);
+            while (key_end > key && (key_end[-1] == ' ' ||
+                                     key_end[-1] == '\t')) {
+                *--key_end = '\0';
+            }
+            while (*value == ' ' || *value == '\t') value++;
+        }
+        if (!*value) continue;
+        if (!*key || !strcasecmp(key, "font") ||
+            !strcasecmp(key, "font_family")) {
+            snprintf(g_font_family, sizeof g_font_family, "%s", value);
+            found = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
 }
 
 /* Explicit Pango font options override anything derived from the target
@@ -2869,6 +2928,16 @@ ctl_handle_line(App *a, char *line)
         return;
     }
 
+    if (!strcmp(line, "fonts")) {
+        char old[sizeof(g_font_family)];
+        snprintf(old, sizeof old, "%s", g_font_family);
+        if (fonts_config_load() && strcmp(old, g_font_family) != 0) {
+            font_cache_clear();
+            a->dirty = 1;
+        }
+        return;
+    }
+
     if (!strncmp(line, "rainbow", 7) &&
         (line[7] == '\0' || line[7] == ' ' || line[7] == '\t')) {
         const char *arg = line + 7;
@@ -3244,6 +3313,8 @@ static int write_screenshot(const char *path)
 
 int main(int argc, char **argv)
 {
+    (void)fonts_config_load();
+
     if (!accent_cli(&argc, argv))
         return 2;
 
@@ -3256,6 +3327,7 @@ int main(int argc, char **argv)
                "the default accent is #E8A03C (amber)\n\n"
                "controls: Space/Enter start or stop, Esc/q quit\n"
                "live accent: jtspeedtestctl accent '#RRGGBB'\n"
+               "live font:   jtspeedtestctl fonts\n"
                "requires a Wayland compositor supporting xdg-shell\n", argv[0]);
         return 0;
     }

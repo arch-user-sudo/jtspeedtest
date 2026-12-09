@@ -25,6 +25,7 @@ The accent can also be changed while the window is running:
 ```sh
 jtspeedtestctl accent '#378484'
 jtspeedtestctl '#378484'      # shorthand
+jtspeedtestctl fonts          # re-read /etc/jt/fonts.conf
 jtspeedtestctl quit
 ```
 
