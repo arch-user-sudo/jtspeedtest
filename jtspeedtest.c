@@ -453,10 +453,14 @@ static int fonts_config_load(void)
 static void
 font_antialias_off(PangoLayout *layout)
 {
-    cairo_font_options_t *opts = cairo_font_options_create();
-    cairo_font_options_set_antialias(opts, CAIRO_ANTIALIAS_NONE);
+    /* The options never change and Pango copies them, so build the
+     * identical object once instead of on every layout. */
+    static cairo_font_options_t *opts;
+    if (!opts) {
+        opts = cairo_font_options_create();
+        cairo_font_options_set_antialias(opts, CAIRO_ANTIALIAS_NONE);
+    }
     pango_cairo_context_set_font_options(pango_layout_get_context(layout), opts);
-    cairo_font_options_destroy(opts);
 }
 
 static PangoLayout *layout_make(cairo_t *cr, const char *text,
@@ -475,19 +479,6 @@ static PangoLayout *layout_make(cairo_t *cr, const char *text,
         pango_attr_list_unref(attrs);
     }
     return l;
-}
-
-static double text_width(cairo_t *cr, const char *text, double size,
-                         int weight, double spacing)
-{
-    if (!text || !*text)
-        return 0.0;
-    PangoLayout *l = layout_make(cr, text, size, weight, spacing);
-    PangoRectangle logical;
-    pango_layout_get_pixel_extents(l, NULL, &logical);
-    double w = logical.width;
-    g_object_unref(l);
-    return w;
 }
 
 static double text_draw(cairo_t *cr, const char *text, double size, int weight,
@@ -1218,8 +1209,11 @@ static void bg_gradient_fill(cairo_surface_t *surf, int w, int h,
             px[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
         }
         uint32_t *row = (uint32_t *)(data + (size_t)y * (size_t)stride);
-        for (int x = 0; x < w; x++)
-            row[x] = px[x & 7];
+        int x = 0;
+        for (; x + 8 <= w; x += 8)
+            memcpy(row + x, px, sizeof px);
+        for (int i = 0; x < w; x++, i++)
+            row[x] = px[i];
     }
     cairo_surface_mark_dirty(surf);
 }
@@ -1582,8 +1576,10 @@ static void paint_phase_bar(cairo_t *cr, const View *v)
         }
     }
 
-    /* status line */
-    double tw = text_width(cr, s->status, 11.0, 400, 0.15);
+    /* status line: draw the text first and reuse its measured width for
+     * the dot, which sits to the left of the text and never overlaps it. */
+    double tw = text_draw(cr, s->status, 11.0, 400, C_DIM, 0.92,
+                          GAUGE_CX, 333.0, ALIGN_CENTER, 0.15);
     unsigned dot = C_ACCENT;
 
     if (s->phase == PH_DONE)
@@ -1596,9 +1592,6 @@ static void paint_phase_bar(cairo_t *cr, const View *v)
         cairo_arc(cr, dx, 341.0, 2.0, 0.0, 2.0 * PI);
         cairo_fill(cr);
     }
-
-    text_draw(cr, s->status, 11.0, 400, C_DIM, 0.92,
-              GAUGE_CX, 333.0, ALIGN_CENTER, 0.15);
 }
 
 static void paint_card(cairo_t *cr, const View *v,
@@ -1640,8 +1633,8 @@ static void paint_button(cairo_t *cr, const View *v, int running)
     double bx = (WIN_W - bw) / 2.0;
     double by = 532.0;
 
+    rgba(cr, C_ACCENT, running ? 0.012 : 0.020);
     for (int i = 3; i >= 1; i--) {
-        rgba(cr, C_ACCENT, running ? 0.012 : 0.020);
         rounded_rect(cr, bx - i * 3.0, by - i * 3.0,
                      bw + i * 6.0, bh + i * 6.0, 23.0 + i * 3.0);
         cairo_fill(cr);
@@ -1666,11 +1659,16 @@ static void paint_button(cairo_t *cr, const View *v, int running)
 
     const char *label = running ? "Stop test" : "Start test";
     unsigned ink = running ? C_ACCENT : C_ON_ACCENT;
-    double tw = text_width(cr, label, 14.0, 600, 0.3);
     double iconw = 10.0;
     double gap = 10.0;
-    double gx = (WIN_W - (iconw + gap + tw)) / 2.0;
     double cy = by + bh / 2.0;
+
+    /* Draw the label first and reuse its measured width to place the
+     * icon; the two never overlap, so the drawing order is invisible. */
+    double tw = text_draw(cr, label, 14.0, 600, ink, 1.0,
+                          WIN_W / 2.0 + (iconw + gap) / 2.0, cy - 9.5,
+                          ALIGN_CENTER, 0.3);
+    double gx = (WIN_W - (iconw + gap + tw)) / 2.0;
 
     if (running) {
         rgba(cr, ink, 0.95);
@@ -1684,9 +1682,6 @@ static void paint_button(cairo_t *cr, const View *v, int running)
         rgba(cr, ink, 1.0);
         cairo_fill(cr);
     }
-
-    text_draw(cr, label, 14.0, 600, ink, 1.0,
-              gx + iconw + gap, cy - 9.5, ALIGN_LEFT, 0.3);
 }
 
 static void paint_header(cairo_t *cr, const View *v, int running)
@@ -1730,7 +1725,8 @@ static void paint_footer(cairo_t *cr, const View *v, int running)
 static void paint_content(cairo_t *cr, const View *v)
 {
     /* Rainbow follows wall time, not the clamped animation clock. */
-    accent_tick(mono_sec());
+    if (rainbow_mode)
+        accent_tick(mono_sec());
 
     const Snap *s = v->s;
     int running = is_running(s->phase);
@@ -2624,7 +2620,7 @@ static void pointer_button(void *data, struct wl_pointer *pointer,
     a->hover_start = hit_start(x, y);
 
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
-        if (hit_start(x, y)) {
+        if (a->hover_start) {
             a->press_start = 1;
         } else if (y < 56.0) {
             if (a->toplevel && a->seat)
@@ -2634,7 +2630,7 @@ static void pointer_button(void *data, struct wl_pointer *pointer,
         }
     } else if (a->press_start) {
         a->press_start = 0;
-        if (hit_start(x, y))
+        if (a->hover_start)
             toggle_test(a);
     }
     a->dirty = 1;
